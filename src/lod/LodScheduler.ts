@@ -1,6 +1,7 @@
 import type * as Cesium from 'cesium';
 import { selectAcross, type LodTree } from './selectNodes';
 import { WorkerPool } from '../worker/WorkerPool';
+import { HqSplatRenderer } from '../renderer/HqSplatRenderer';
 import CopcWorker from '../worker/worker.ts?worker&inline';
 
 export interface LodClient<N = unknown> {
@@ -24,6 +25,7 @@ export class LodScheduler {
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly removeListeners: (() => void)[];
   private pool: WorkerPool | undefined;
+  private renderer: HqSplatRenderer | undefined;
   private destroyed = false;
 
   constructor(
@@ -61,6 +63,20 @@ export class LodScheduler {
     return this.pool;
   }
 
+  /**
+   * The one splat renderer of every `hqSplats` source on this scheduler, added to the scene on
+   * first use and removed by `destroy()`. A source hides its own nodes with its own `show`; this
+   * renderer's `show`, `edl` and `depthDilate` act on all of them.
+   */
+  get splats(): HqSplatRenderer {
+    if (!this.renderer) {
+      this.renderer = new HqSplatRenderer();
+      // A load still in flight at destroy() asks afterwards: it gets a renderer that is never drawn.
+      if (!this.destroyed) this.viewer.scene.primitives.add(this.renderer);
+    }
+    return this.renderer;
+  }
+
   update(): void {
     this.lastUpdate = performance.now();
     const clients = [...this.clients].filter((client) => client.isVisible?.() ?? true);
@@ -87,6 +103,9 @@ export class LodScheduler {
     this.clients.clear();
     this.destroyed = true;
     this.pool?.destroy();
+    // viewer.destroy() already destroyed it with the rest of the scene's primitives.
+    if (this.renderer && !this.viewer.isDestroyed())
+      this.viewer.scene.primitives.remove(this.renderer);
   }
 
   private onPreRender(): void {

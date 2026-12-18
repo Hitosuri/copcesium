@@ -3,6 +3,9 @@ import * as Cesium from 'cesium';
 import { LodScheduler, type LodClient } from './LodScheduler';
 import type { LodTree } from './selectNodes';
 
+// Its render states need a WebGL context's limits; nothing here draws.
+vi.mock('../renderer/HqSplatRenderer', () => ({ HqSplatRenderer: class {} }));
+
 function fakeViewer() {
   const camera = {
     positionWC: new Cesium.Cartesian3(0, 0, 30),
@@ -21,6 +24,7 @@ function fakeViewer() {
     preRender: new Cesium.Event(),
     canvas: { clientHeight: 1000 },
     requestRender: vi.fn(),
+    primitives: { add: vi.fn(), remove: vi.fn() },
   };
   return { scene, camera, isDestroyed: () => false } as unknown as Cesium.Viewer;
 }
@@ -149,5 +153,47 @@ describe('LodScheduler.workerPool', () => {
 
     expect(FakeWorker.created).toHaveLength(0);
     await expect(pool.run('x')).rejects.toThrow(/destroy/);
+  });
+});
+
+describe('LodScheduler.splats', () => {
+  it('adds one renderer to the scene on first use and removes it on destroy()', () => {
+    const viewer = fakeViewer();
+    const scheduler = new LodScheduler(viewer, options);
+    expect(viewer.scene.primitives.add).not.toHaveBeenCalled();
+
+    const splats = scheduler.splats;
+
+    expect(scheduler.splats).toBe(splats);
+    expect(viewer.scene.primitives.add).toHaveBeenCalledTimes(1);
+    expect(viewer.scene.primitives.add).toHaveBeenCalledWith(splats);
+
+    scheduler.destroy();
+
+    expect(viewer.scene.primitives.remove).toHaveBeenCalledWith(splats);
+  });
+
+  // The page's cleanup order: viewer.destroy() has already destroyed the renderer with the scene.
+  it('leaves the scene alone when destroyed after its viewer', () => {
+    let destroyed = false;
+    const viewer = fakeViewer();
+    Object.assign(viewer, { isDestroyed: () => destroyed });
+    const scheduler = new LodScheduler(viewer, options);
+    void scheduler.splats;
+
+    destroyed = true;
+
+    expect(() => scheduler.destroy()).not.toThrow();
+    expect(viewer.scene.primitives.remove).not.toHaveBeenCalled();
+  });
+
+  it('never adds a renderer first asked for after destroy()', () => {
+    const viewer = fakeViewer();
+    const scheduler = new LodScheduler(viewer, options);
+    scheduler.destroy();
+
+    void scheduler.splats;
+
+    expect(viewer.scene.primitives.add).not.toHaveBeenCalled();
   });
 });

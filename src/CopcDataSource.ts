@@ -218,6 +218,7 @@ export class CopcDataSource implements LodClient<string> {
   private _removeUpdateListener: () => void = () => {};
   private _removeMoveEndListener: () => void = () => {};
   private _removeFromScheduler: () => void = () => {};
+  private _show = true;
   private _destroyed = false;
 
   private constructor(
@@ -255,8 +256,10 @@ export class CopcDataSource implements LodClient<string> {
       opacity: validateOpacity(options.opacity),
     };
     this._autoIntensityRange = options.intensityRange === undefined;
-    this._splats = options.hqSplats ? viewer.scene.primitives.add(new HqSplatRenderer()) : null;
-    this._visibleNodes = this._splats?.visibleNodes ?? new VisibleNodesTexture();
+    this._splats = options.hqSplats
+      ? (options.scheduler?.splats ?? viewer.scene.primitives.add(new HqSplatRenderer()))
+      : null;
+    this._visibleNodes = new VisibleNodesTexture();
     this._nodeCache = new NodeCache(
       options.maxCacheNodes,
       (_key, node) => this._destroyLoadedNode(node),
@@ -291,7 +294,17 @@ export class CopcDataSource implements LodClient<string> {
   };
 
   isVisible(): boolean {
-    return this._splats?.show ?? true;
+    return this._show;
+  }
+
+  /** Draws this source's nodes. Hidden, they stay loaded and its scheduler stops selecting for it. */
+  get show(): boolean {
+    return this._show;
+  }
+  set show(value: boolean) {
+    if (value === this._show) return;
+    this._show = value;
+    this._viewer.scene.requestRender();
   }
 
   /**
@@ -650,6 +663,7 @@ export class CopcDataSource implements LodClient<string> {
       );
       primitive.depth = getDepth(key);
       primitive.visibleNodes = this._visibleNodes;
+      primitive.layer = this;
       if (this._destroyed) {
         primitive.destroy();
         return;
@@ -1036,6 +1050,10 @@ export class CopcDataSource implements LodClient<string> {
     return this._nodeCache.size;
   }
 
+  /**
+   * The renderer that draws this source: with `scheduler`, the scheduler's `splats`, shared by
+   * every source on it, so its `show` hides them all; hide this one with `show`.
+   */
   get splats(): HqSplatRenderer | null {
     return this._splats;
   }
@@ -1066,7 +1084,8 @@ export class CopcDataSource implements LodClient<string> {
     // A shared pool outlives this source: take its tasks out of the queue and off the workers.
     else for (const cancel of this._cancels.values()) cancel();
     this._nodeCache.destroy();
-    if (this._splats) this._viewer.scene.primitives.remove(this._splats);
-    else this._visibleNodes.destroy();
+    if (this._splats && !this._options.scheduler)
+      this._viewer.scene.primitives.remove(this._splats);
+    this._visibleNodes.destroy();
   }
 }

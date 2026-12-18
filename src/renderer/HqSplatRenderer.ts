@@ -6,7 +6,6 @@ import {
   vertexShaderSource,
 } from './shaders';
 import type { PointCloudPrimitive } from './PointCloudPrimitive';
-import { VisibleNodesTexture } from './visibleNodes';
 
 // Cesium's renderer internals have no public type declarations; only the
 // members this file uses are declared here.
@@ -98,6 +97,9 @@ export const SPLAT_ATTRIBUTE_LOCATIONS = {
  * Meant for `scene.logarithmicDepthBuffer = true` (the default), which is a single depth frustum.
  * Without it Cesium splits the scene into depth slabs and the pushed-back splats straddle the
  * seams.
+ *
+ * One renderer can draw the nodes of many sources (`LodScheduler.splats`): its targets and
+ * full-screen passes are paid once, and each node's `layer.show` hides that node's source alone.
  */
 export class HqSplatRenderer {
   readonly depthShaderProgram = new Map<unknown, Destroyable>();
@@ -130,8 +132,6 @@ export class HqSplatRenderer {
   readonly depthDilate = { radius: 0 };
 
   show = true;
-
-  readonly visibleNodes = new VisibleNodesTexture();
 
   private readonly _nodes = new Set<PointCloudPrimitive>();
   private _framebuffer: Destroyable | null = null;
@@ -232,9 +232,13 @@ export class HqSplatRenderer {
     this._context = context;
     const shown: PointCloudPrimitive[] = [];
     for (const node of this._nodes) {
-      if (node.show && !node.isDestroyed()) shown.push(node);
+      if (node.show && node.layer?.show !== false && !node.isDestroyed()) shown.push(node);
     }
-    if (shown.length === 0) return;
+    if (shown.length === 0) {
+      this.stats.nodes = this.stats.points = 0;
+      this.stats.byDepth = [];
+      return;
+    }
 
     this._ensureTargets(context);
 
@@ -418,7 +422,6 @@ export class HqSplatRenderer {
     if (this._destroyed) return;
     this._destroyed = true;
     this._destroyTargets();
-    this.visibleNodes.destroy();
     for (const sp of this.depthShaderProgram.values()) sp.destroy();
     for (const sp of this.attributeShaderProgram.values()) sp.destroy();
     this._nodes.clear();

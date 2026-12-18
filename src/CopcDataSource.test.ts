@@ -90,6 +90,19 @@ vi.mock('./lod/boundingVolume', async (importOriginal) => {
   };
 });
 
+// Its render states need a WebGL context's limits; these tests only check who holds it.
+vi.mock('./renderer/HqSplatRenderer', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./renderer/HqSplatRenderer')>()),
+  HqSplatRenderer: class {
+    show = true;
+    add(): void {}
+    remove(): void {}
+    isDestroyed(): boolean {
+      return false;
+    }
+  },
+}));
+
 const { CopcDataSource } = await import('./CopcDataSource');
 const { LodScheduler } = await import('./lod/LodScheduler');
 
@@ -167,6 +180,7 @@ function makeFakeViewer() {
       canvas: { clientHeight: 600 },
       requestRender,
     },
+    isDestroyed: () => false,
   } as unknown as Viewer;
   return {
     viewer,
@@ -1167,6 +1181,50 @@ describe('CopcDataSource on a shared LodScheduler', () => {
 
     expect(() => ds.destroy()).not.toThrow();
     expect(workerPoolSizes.every((size) => size === 0)).toBe(true);
+  });
+
+  it("draws every hqSplats source through the scheduler's one renderer, which outlives them", async () => {
+    const { viewer, addPrimitive, removePrimitive } = makeFakeViewer();
+    const scheduler = new LodScheduler(viewer, lod);
+    const options = { scheduler, hqSplats: true, autoFrame: false };
+    mockCopc(undefined);
+    const a = await CopcDataSource.load(url, viewer, options);
+    mockCopc(undefined);
+    const b = await CopcDataSource.load(url, viewer, options);
+
+    expect(a.splats).toBe(scheduler.splats);
+    expect(b.splats).toBe(scheduler.splats);
+    expect(addPrimitive).toHaveBeenCalledTimes(1);
+
+    a.destroy();
+    b.destroy();
+    expect(removePrimitive).not.toHaveBeenCalled();
+    expect(scheduler.splats.isDestroyed()).toBe(false);
+
+    scheduler.destroy();
+    expect(removePrimitive).toHaveBeenCalledWith(a.splats);
+  });
+
+  it('hides one source with its own show, not the renderer it shares', async () => {
+    const { viewer, addPrimitive, requestRender } = makeFakeViewer();
+    const scheduler = new LodScheduler(viewer, lod);
+    const options = { scheduler, hqSplats: true, autoFrame: false };
+    mockCopc(undefined);
+    const a = await CopcDataSource.load(url, viewer, options);
+    mockCopc(undefined);
+    const b = await CopcDataSource.load(url, viewer, options);
+    workerPoolRun.mockResolvedValueOnce(renderData);
+    a.applySelection(['0-0-0-0']);
+    await vi.waitFor(() => expect(addPrimitive).toHaveBeenCalledTimes(2)); // the renderer, then a's node
+    requestRender.mockClear();
+
+    a.show = false;
+
+    expect((addPrimitive.mock.calls[1]![0] as { layer: unknown }).layer).toBe(a);
+    expect(a.isVisible()).toBe(false);
+    expect(b.isVisible()).toBe(true);
+    expect(scheduler.splats.show).toBe(true);
+    expect(requestRender).toHaveBeenCalled();
   });
 });
 

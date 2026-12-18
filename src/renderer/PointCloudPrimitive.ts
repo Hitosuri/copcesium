@@ -148,8 +148,9 @@ export class PointCloudPrimitive {
   nodeSpacing: number;
   /** This node's texel in `visibleNodes`; -1 sizes every point at `nodeSpacing`. */
   vnStart = -1;
-  /** Takes precedence over the splat renderer's texture. */
   visibleNodes: VisibleNodesTexture | null = null;
+  /** The source this node draws for: hidden (`show` false), it hides the node, even on a shared renderer. */
+  layer: { readonly show: boolean } | null = null;
   depth = 0;
   private readonly _splats: HqSplatRenderer | null;
   private _splatCommands: { depth: DrawCommandLike; attribute: DrawCommandLike } | null;
@@ -198,7 +199,7 @@ export class PointCloudPrimitive {
 
   // Called by PrimitiveCollection every frame.
   update(frameState: { context: unknown; commandList: unknown[] }): void {
-    if (!this.show || this._destroyed || this._splats) return;
+    if (!this.show || this.layer?.show === false || this._destroyed || this._splats) return;
     if (!this._cmd) {
       // A GPU init failure (context loss, out of VRAM, ...) must not throw here:
       // that would abort Cesium's whole frame loop. Skip just this node instead.
@@ -381,8 +382,7 @@ export class PointCloudPrimitive {
       u_pixelSize: () => style.pixelSize,
       u_pointSizeMode: () => style.pointSizeMode,
       u_nodeSpacing: () => this.nodeSpacing,
-      u_visibleNodes: () =>
-        (this.visibleNodes ?? this._splats?.visibleNodes)?.get(context) ?? defaultTexture,
+      u_visibleNodes: () => this.visibleNodes?.get(context) ?? defaultTexture,
       u_vnStart: () => (this._hasLocalPositions ? this.vnStart : -1),
       u_colorMode: () => style.colorMode,
       u_depth: () => this.depth,

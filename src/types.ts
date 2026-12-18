@@ -135,7 +135,8 @@ export interface CopcDataSourceOptions {
   intensityRange?: [number, number];
   /**
    * Draw the cloud with potree-style HQ splatting (see `HqSplatRenderer`)
-   * instead of plain points.
+   * instead of plain points. With `scheduler`, through the scheduler's one
+   * shared renderer (`LodScheduler.splats`).
    */
   hqSplats?: boolean;
   scheduler?: LodScheduler;
@@ -179,7 +180,7 @@ export interface NodeRenderData {
   elevations: Uint16Array;
   /**
    * Point position normalized 0..65535 inside its node's cube, 3 per point. Enables per-point
-   * adaptive sizing through the visible-nodes texture (`HqSplatRenderer.visibleNodes`).
+   * adaptive sizing through the visible-nodes texture (`VisibleNodesTexture`).
    */
   localPositions?: Uint16Array;
   pointCount: number;
