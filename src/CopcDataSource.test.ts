@@ -71,8 +71,11 @@ vi.mock('./copc/RangeFetcher', async (importOriginal) => {
 // lod/selectNodes.test.ts, so it's stubbed here to a fixed key rather than
 // requiring a geometrically valid camera/frustum in every test.
 const selectNodesMock = vi.fn<(...args: unknown[]) => string[]>();
+/** A shared `LodScheduler` pass: one selection per visible source, in the order they joined it. */
+const selectAcrossMock = vi.fn<(...args: unknown[]) => string[][]>();
 vi.mock('./lod/selectNodes', () => ({
   selectNodes: (...args: unknown[]) => selectNodesMock(...args),
+  selectAcross: (...args: unknown[]) => selectAcrossMock(...args),
 }));
 
 // _updateVisibility() (the per-frame path) calls getCullingVolume/isInFrustum
@@ -105,6 +108,8 @@ vi.mock('./renderer/HqSplatRenderer', async (importOriginal) => ({
 
 const { CopcDataSource } = await import('./CopcDataSource');
 const { LodScheduler } = await import('./lod/LodScheduler');
+const { WorkerPool: RealWorkerPool } =
+  await vi.importActual<typeof import('./worker/WorkerPool')>('./worker/WorkerPool');
 
 /** A pending-forever cancellable promise, for tests that need to observe a
  *  load stuck mid-flight rather than resolving it. */
@@ -1225,6 +1230,202 @@ describe('CopcDataSource on a shared LodScheduler', () => {
     expect(b.isVisible()).toBe(true);
     expect(scheduler.splats.show).toBe(true);
     expect(requestRender).toHaveBeenCalled();
+  });
+
+  it('cancels its pending loads when hidden, keeping the nodes it has loaded', async () => {
+    const scheduler = new LodScheduler(makeFakeViewer().viewer, lod);
+    const { viewer, addPrimitive, removePrimitive } = makeFakeViewer();
+    mockCopc(undefined, EXTRA_NODES);
+    const ds = await CopcDataSource.load(url, viewer, { scheduler, autoFrame: false });
+    workerPoolRun.mockReturnValueOnce(makeResolvedCancellable(renderData));
+    ds.applySelection(['0-0-0-0']);
+    await vi.waitFor(() => expect(addPrimitive).toHaveBeenCalledTimes(1));
+
+    const fetching = makePendingCancellable<Uint8Array>();
+    const decoding = makePendingCancellable<NodeRenderData>();
+    rangeFetcherFetch.mockReturnValueOnce(fetching);
+    workerPoolRun.mockReturnValueOnce(decoding);
+    ds.applySelection(['0-0-0-0', '1-0-0-0', '1-1-1-1']);
+    await vi.waitFor(() => expect(workerPoolRun).toHaveBeenCalledTimes(2));
+
+    ds.show = false;
+
+    expect(fetching.cancel).toHaveBeenCalledTimes(1);
+    expect(decoding.cancel).toHaveBeenCalledTimes(1);
+    expect(removePrimitive).not.toHaveBeenCalled();
+    expect(ds.cacheSize).toBe(1);
+  });
+
+  // The page's teardown: the viewer goes, then scheduler.destroy() takes the pool down under
+  // sources that are never destroyed themselves.
+  it('logs nothing when the pool is destroyed under its running, queued and later decodes', async () => {
+    const pool = new RealWorkerPool(
+      () => ({ postMessage() {}, terminate() {} }) as unknown as Worker,
+      1,
+    );
+    const run = vi.spyOn(pool, 'run');
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    onTestFinished(() => errorSpy.mockRestore());
+    mockCopc(undefined, EXTRA_NODES);
+    const ds = await CopcDataSource.load(url, makeFakeViewer().viewer, { autoFrame: false }, pool);
+    ds.applySelection(['1-0-0-0', '1-1-1-1']);
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2));
+
+    pool.destroy();
+    await vi.waitFor(() => expect(ds.stats.pendingNodes).toBe(0));
+    ds.applySelection(['2-0-0-0']);
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(3));
+    await vi.waitFor(() => expect(ds.stats.pendingNodes).toBe(0));
+
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('CopcDataSource under a LodScheduler maxCachePoints', () => {
+  const url = 'https://example.com/sample.copc.laz';
+  // Siblings: none replaces another, so a deselected one is hidden in the same pass.
+  const NODES: Record<string, Hierarchy.Node> = {
+    '1-0-0-0': { pointCount: 1, pointDataOffset: 1, pointDataLength: 1 },
+    '1-0-0-1': { pointCount: 1, pointDataOffset: 2, pointDataLength: 1 },
+    '1-0-1-0': { pointCount: 1, pointDataOffset: 3, pointDataLength: 1 },
+  };
+  const [k1, k2, k3] = Object.keys(NODES);
+
+  /** Every node loads as 1 point (`renderData`), so a budget counts nodes. */
+  async function setup(maxCachePoints: number, count: number) {
+    const clock = useFakeClock();
+    workerPoolRun.mockImplementation(() => makeResolvedCancellable(renderData));
+    onTestFinished(() => workerPoolRun.mockReset());
+    const scheduler = new LodScheduler(makeFakeViewer().viewer, {
+      sseThreshold: 250,
+      maxVisibleNodes: 100,
+      maxPoints: 5_000_000,
+      maxCachePoints,
+    });
+    const sources = [];
+    for (let i = 0; i < count; i++) {
+      const fake = makeFakeViewer();
+      mockCopc(undefined, NODES);
+      sources.push({
+        ...fake,
+        ds: await CopcDataSource.load(url, fake.viewer, { scheduler, autoFrame: false }),
+      });
+    }
+    const pass = (...selections: string[][]) => {
+      selectAcrossMock.mockReturnValue(selections);
+      clock.advance(1);
+      scheduler.update();
+    };
+    return { sources, pass };
+  }
+
+  it('frees the least-recently-selected nodes of every source past the budget, never a selected one', async () => {
+    const {
+      sources: [a, b],
+      pass,
+    } = await setup(3, 2);
+    pass([k1], [k1]);
+    await vi.waitFor(() => expect(a.addPrimitive).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(b.addPrimitive).toHaveBeenCalledTimes(1));
+    pass([k2], [k1]);
+    await vi.waitFor(() => expect(a.addPrimitive).toHaveBeenCalledTimes(2));
+    pass([k2], [k2]);
+    await vi.waitFor(() => expect(b.addPrimitive).toHaveBeenCalledTimes(2));
+
+    pass([k2], [k2]);
+
+    expect(a.removePrimitive.mock.calls).toEqual([[a.addPrimitive.mock.calls[0][0]]]);
+    expect(b.removePrimitive).not.toHaveBeenCalled();
+
+    pass([k2, k3], [k2, k3]);
+    await vi.waitFor(() => expect(a.addPrimitive).toHaveBeenCalledTimes(3));
+    await vi.waitFor(() => expect(b.addPrimitive).toHaveBeenCalledTimes(3));
+    pass([k2, k3], [k2, k3]);
+
+    expect(b.removePrimitive.mock.calls).toEqual([[b.addPrimitive.mock.calls[0][0]]]);
+    expect(a.removePrimitive).toHaveBeenCalledTimes(1);
+    expect([a.ds.cacheSize, b.ds.cacheSize]).toEqual([2, 2]);
+  });
+
+  it("frees a hidden source's nodes, and those of a source out of view, when over budget", async () => {
+    const {
+      sources: [a, b, c],
+      pass,
+    } = await setup(1, 3);
+    pass([k1], [k1], [k1]);
+    for (const { addPrimitive } of [a, b, c]) {
+      await vi.waitFor(() => expect(addPrimitive).toHaveBeenCalledTimes(1));
+    }
+
+    a.ds.show = false;
+    pass([k1], []); // b and c, the visible ones: c is out of view
+
+    expect(a.removePrimitive).toHaveBeenCalledWith(a.addPrimitive.mock.calls[0][0]);
+    expect(c.removePrimitive).toHaveBeenCalledWith(c.addPrimitive.mock.calls[0][0]);
+    expect(b.removePrimitive).not.toHaveBeenCalled();
+  });
+
+  it('never frees a node still decoding; one landing after its deselection goes on the next pass', async () => {
+    const {
+      sources: [a, b],
+      pass,
+    } = await setup(1, 2);
+    pass([], [k1, k2]);
+    await vi.waitFor(() => expect(b.addPrimitive).toHaveBeenCalledTimes(2));
+    let finishDecode!: (data: NodeRenderData) => void;
+    const decoding = new Promise<NodeRenderData>((resolve) => (finishDecode = resolve));
+    const decode = Object.assign(decoding, { cancel: vi.fn() });
+    workerPoolRun.mockReturnValueOnce(decode);
+
+    pass([k1], [k1, k2]);
+    await vi.waitFor(() => expect(workerPoolRun).toHaveBeenCalledTimes(3));
+    pass([k1], [k1, k2]);
+    expect(decode.cancel).not.toHaveBeenCalled();
+
+    pass([], [k1, k2]);
+    expect(decode.cancel).toHaveBeenCalledTimes(1);
+    finishDecode(renderData); // a worker that answered before the cancel reached it
+    await vi.waitFor(() => expect(a.addPrimitive).toHaveBeenCalledTimes(1));
+    pass([], [k1, k2]);
+
+    expect(a.removePrimitive).toHaveBeenCalledWith(a.addPrimitive.mock.calls[0][0]);
+    expect(a.ds.cacheSize).toBe(0);
+    expect(b.removePrimitive).not.toHaveBeenCalled();
+  });
+
+  it('frees children before their parent when both were last selected in the same pass', async () => {
+    const {
+      sources: [a],
+      pass,
+    } = await setup(1, 1);
+    const selection = ['0-0-0-0', k1, k2];
+    pass(selection);
+    await vi.waitFor(() => expect(a.addPrimitive).toHaveBeenCalledTimes(3));
+    pass(selection);
+
+    pass([]);
+
+    const freedDepths = a.removePrimitive.mock.calls.map(([primitive]) => primitive.depth);
+    expect(freedDepths).toEqual([1, 1]);
+    expect(a.ds.cacheSize).toBe(1);
+  });
+
+  it('loads a freed node again when a later pass selects it', async () => {
+    const {
+      sources: [a, b],
+      pass,
+    } = await setup(1, 2);
+    pass([k1], []);
+    await vi.waitFor(() => expect(a.addPrimitive).toHaveBeenCalledTimes(1));
+    pass([], [k1]);
+    await vi.waitFor(() => expect(b.addPrimitive).toHaveBeenCalledTimes(1));
+    pass([], [k1]);
+    expect(a.removePrimitive).toHaveBeenCalledTimes(1);
+
+    pass([k1], [k1]);
+
+    await vi.waitFor(() => expect(a.addPrimitive).toHaveBeenCalledTimes(2));
+    expect(a.addPrimitive.mock.calls[1][0].show).toBe(true);
   });
 });
 

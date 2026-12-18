@@ -297,14 +297,34 @@ export class CopcDataSource implements LodClient<string> {
     return this._show;
   }
 
-  /** Draws this source's nodes. Hidden, they stay loaded and its scheduler stops selecting for it. */
+  /**
+   * Draws this source's nodes. Hidden, its scheduler stops selecting for it and its loads are
+   * cancelled; its nodes stay loaded until the scheduler's `maxCachePoints` needs the room.
+   */
   get show(): boolean {
     return this._show;
   }
   set show(value: boolean) {
     if (value === this._show) return;
     this._show = value;
+    // Its scheduler skips a hidden source, so no deselection would cancel these loads or unpin its nodes.
+    if (!value && this._options.scheduler) {
+      this._cancelStaleLoads(new Set());
+      this._nodeCache.pin(new Set());
+    }
     this._viewer.scene.requestRender();
+  }
+
+  residentPoints(): number {
+    return this._nodeCache.points;
+  }
+
+  forEachEvictable(visit: (key: string, points: number, lastSelected: number) => void): void {
+    this._nodeCache.forEachUnpinned(visit);
+  }
+
+  evict(key: string): void {
+    this._nodeCache.delete(key);
   }
 
   /**

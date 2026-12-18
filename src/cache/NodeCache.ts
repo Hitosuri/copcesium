@@ -22,10 +22,10 @@ const BYTES_PER_POINT = 21;
  * them down. Keeps this class free of any Cesium dependency.
  */
 export class NodeCache {
-  private readonly nodes = new Map<string, LoadedNode>();
+  private readonly nodes = new Map<string, { node: LoadedNode; usedAt: number }>();
   private pinned: ReadonlySet<string> = new Set();
   private destroyed = false;
-  private bytes = 0;
+  private resident = 0;
 
   constructor(
     private readonly maxNodes: number,
@@ -34,20 +34,24 @@ export class NodeCache {
   ) {}
 
   get(key: string): LoadedNode | undefined {
-    const node = this.nodes.get(key);
-    if (node === undefined) return undefined;
+    const entry = this.nodes.get(key);
+    if (entry === undefined) return undefined;
     this.nodes.delete(key);
-    this.nodes.set(key, node);
-    return node;
+    this.nodes.set(key, entry);
+    return entry.node;
   }
 
   /** Reads a node without bumping its LRU recency, for hot per-frame lookups. */
   peek(key: string): LoadedNode | undefined {
-    return this.nodes.get(key);
+    return this.nodes.get(key)?.node;
   }
 
   get size(): number {
     return this.nodes.size;
+  }
+
+  get points(): number {
+    return this.resident;
   }
 
   set(key: string, node: LoadedNode): void {
@@ -60,16 +64,16 @@ export class NodeCache {
     // Overwriting an existing key must tear the old node down through onEvict —
     // a plain delete would drop it from the map while its GPU resources leak.
     // Skip when the same object is re-set (a pure recency bump).
-    const prev = this.nodes.get(key);
+    const prev = this.nodes.get(key)?.node;
     if (prev !== undefined && prev !== node) {
       this.onEvict(key, prev);
     }
     if (prev !== node) {
-      if (prev !== undefined) this.bytes -= this._nodeBytes(prev);
-      this.bytes += this._nodeBytes(node);
+      if (prev !== undefined) this.resident -= prev.pointCount;
+      this.resident += node.pointCount;
     }
     this.nodes.delete(key);
-    this.nodes.set(key, node);
+    this.nodes.set(key, { node, usedAt: performance.now() });
     this._evictOverBudget();
   }
 
@@ -92,26 +96,45 @@ export class NodeCache {
    */
   pin(keys: Set<string>): void {
     this.pinned = keys;
-    // get() re-inserts to refresh recency; the node itself isn't needed here.
-    for (const key of keys) this.get(key);
+    const now = performance.now();
+    for (const key of keys) {
+      const entry = this.nodes.get(key);
+      if (entry === undefined) continue;
+      this.nodes.delete(key);
+      this.nodes.set(key, entry);
+      entry.usedAt = now;
+    }
+  }
+
+  forEachUnpinned(visit: (key: string, points: number, usedAt: number) => void): void {
+    for (const [key, { node, usedAt }] of this.nodes) {
+      if (!this.pinned.has(key)) visit(key, node.pointCount, usedAt);
+    }
+  }
+
+  delete(key: string): void {
+    const entry = this.nodes.get(key);
+    if (entry === undefined) return;
+    this.nodes.delete(key);
+    this.resident -= entry.node.pointCount;
+    this.onEvict(key, entry.node);
   }
 
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
-    for (const [key, node] of this.nodes) {
+    for (const [key, { node }] of this.nodes) {
       this.onEvict(key, node);
     }
     this.nodes.clear();
-    this.bytes = 0;
-  }
-
-  private _nodeBytes(node: LoadedNode): number {
-    return node.pointCount * BYTES_PER_POINT;
+    this.resident = 0;
   }
 
   private _isOverBudget(): boolean {
-    return this.nodes.size > this.maxNodes || (this.maxBytes !== undefined && this.bytes > this.maxBytes);
+    return (
+      this.nodes.size > this.maxNodes ||
+      (this.maxBytes !== undefined && this.resident * BYTES_PER_POINT > this.maxBytes)
+    );
   }
 
   private _evictOverBudget(): void {
@@ -121,11 +144,7 @@ export class NodeCache {
     // iterator hasn't reached yet.
     for (const key of this.nodes.keys()) {
       if (!this._isOverBudget()) break;
-      if (this.pinned.has(key)) continue;
-      const node = this.nodes.get(key)!;
-      this.nodes.delete(key);
-      this.bytes -= this._nodeBytes(node);
-      this.onEvict(key, node);
+      if (!this.pinned.has(key)) this.delete(key);
     }
   }
 }

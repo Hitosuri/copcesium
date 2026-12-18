@@ -8,6 +8,15 @@ export interface LodClient<N = unknown> {
   readonly tree: LodTree<N>;
   applySelection(selected: N[]): void;
   isVisible?(): boolean;
+  /** Points of every node it holds loaded, drawn or not. */
+  residentPoints?(): number;
+  /**
+   * Visits each loaded node it is not drawing (all of them while hidden) with its points and the
+   * `performance.now()` it was last selected at.
+   */
+  forEachEvictable?(visit: (node: N, points: number, lastSelected: number) => void): void;
+  /** Frees a node `forEachEvictable` visited; selecting it again loads it again. */
+  evict?(node: N): void;
 }
 
 export interface LodSchedulerOptions {
@@ -17,6 +26,12 @@ export interface LodSchedulerOptions {
   intervalMs?: number;
   /** Workers in the decode pool shared by every `CopcDataSource` on this scheduler. Default `5`. */
   concurrency?: number;
+  /**
+   * Bounds the points kept loaded across every client: past it, each pass frees the
+   * least-recently-selected nodes no client draws, hidden and out-of-view clients included.
+   * Unset, only each source's own `maxCacheNodes` / `maxCacheBytes` bound it.
+   */
+  maxCachePoints?: number;
 }
 
 export class LodScheduler {
@@ -80,8 +95,11 @@ export class LodScheduler {
   update(): void {
     this.lastUpdate = performance.now();
     const clients = [...this.clients].filter((client) => client.isVisible?.() ?? true);
-    if (clients.length === 0) return;
+    if (clients.length > 0) this.select(clients);
+    this.evictOverBudget();
+  }
 
+  private select(clients: LodClient[]): void {
     const { scene } = this.viewer;
     const { sseThreshold, maxVisibleNodes, maxPoints } = this.options;
     const selections = selectAcross(
@@ -95,6 +113,30 @@ export class LodScheduler {
       },
     );
     clients.forEach((client, i) => client.applySelection(selections[i]));
+  }
+
+  private evictOverBudget(): void {
+    const budget = this.options.maxCachePoints;
+    if (budget === undefined) return;
+    let resident = 0;
+    for (const client of this.clients) resident += client.residentPoints?.() ?? 0;
+    if (resident <= budget) return;
+
+    const evictable: { client: LodClient; node: unknown; points: number; lastSelected: number }[] =
+      [];
+    for (const client of this.clients) {
+      client.forEachEvictable?.((node, points, lastSelected) =>
+        evictable.push({ client, node, points, lastSelected }),
+      );
+    }
+    // Nodes of one pass share a time and are visited parents first; walking a stable descending
+    // sort from its end frees the oldest first and, within a pass, children before their parents.
+    evictable.sort((a, b) => b.lastSelected - a.lastSelected);
+    for (let i = evictable.length - 1; i >= 0 && resident > budget; i--) {
+      const { client, node, points } = evictable[i];
+      client.evict?.(node);
+      resident -= points;
+    }
   }
 
   destroy(): void {

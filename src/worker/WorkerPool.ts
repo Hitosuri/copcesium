@@ -35,6 +35,12 @@ export interface WorkerCancelRequest {
 /** A `run()` result whose underlying task can be abandoned early. */
 export type CancellablePromise<T> = Promise<T> & { cancel: () => void };
 
+function abortError(message: string): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
 interface Task {
   id: number;
   message: unknown;
@@ -91,7 +97,9 @@ export class WorkerPool {
    */
   run<T>(message: unknown, transfer: Transferable[] = [], timeoutMs = 30_000): CancellablePromise<T> {
     if (this.destroyed) {
-      const rejected = Promise.reject(new Error('WorkerPool: run() called after destroy()')) as CancellablePromise<T>;
+      const rejected = Promise.reject(
+        abortError('WorkerPool: run() called after destroy()'),
+      ) as CancellablePromise<T>;
       rejected.cancel = () => {};
       return rejected;
     }
@@ -116,11 +124,11 @@ export class WorkerPool {
     for (const worker of this.workers) worker.terminate();
     for (const task of this.pending.values()) {
       clearTimeout(task.timer);
-      task.reject(new Error('WorkerPool: destroyed while task was running'));
+      task.reject(abortError('WorkerPool: destroyed while task was running'));
     }
     for (const task of this.queue) {
       clearTimeout(task.timer);
-      task.reject(new Error('WorkerPool: destroyed before task could run'));
+      task.reject(abortError('WorkerPool: destroyed before task could run'));
     }
     this.pending.clear();
     this.queue.length = 0;
@@ -194,9 +202,7 @@ export class WorkerPool {
     if (queueIndex !== -1) {
       this.queue.splice(queueIndex, 1);
       clearTimeout(task.timer);
-      const err = new Error('WorkerPool: task cancelled before it reached a worker');
-      err.name = 'AbortError';
-      task.reject(err);
+      task.reject(abortError('WorkerPool: task cancelled before it reached a worker'));
       return;
     }
     for (const [worker, pending] of this.pending) {

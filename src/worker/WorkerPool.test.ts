@@ -218,7 +218,7 @@ describe('WorkerPool', () => {
     expect(fakeWorkers.every((w) => w.terminated)).toBe(true);
   });
 
-  it('rejects in-flight and queued tasks on destroy()', async () => {
+  it('rejects in-flight and queued tasks on destroy() with an AbortError', async () => {
     const { factory } = makeFactory();
     const pool = new WorkerPool(factory, 1);
 
@@ -227,16 +227,20 @@ describe('WorkerPool', () => {
 
     pool.destroy();
 
-    await expect(running).rejects.toThrow(/destroyed/);
-    await expect(queued).rejects.toThrow(/destroyed/);
+    const abort = { name: 'AbortError', message: expect.stringMatching(/destroyed/) };
+    await expect(running).rejects.toMatchObject(abort);
+    await expect(queued).rejects.toMatchObject(abort);
   });
 
-  it('rejects new run() calls after destroy() without touching any worker', async () => {
+  it('rejects new run() calls after destroy() with an AbortError, without touching any worker', async () => {
     const { factory, fakeWorkers } = makeFactory();
     const pool = new WorkerPool(factory, 1);
     pool.destroy();
 
-    await expect(pool.run('a')).rejects.toThrow(/destroy/);
+    await expect(pool.run('a')).rejects.toMatchObject({
+      name: 'AbortError',
+      message: expect.stringMatching(/destroy/),
+    });
     expect(fakeWorkers[0].received).toHaveLength(0);
   });
 
