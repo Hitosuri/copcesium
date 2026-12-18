@@ -1,5 +1,7 @@
 import type * as Cesium from 'cesium';
 import { selectAcross, type LodTree } from './selectNodes';
+import { WorkerPool } from '../worker/WorkerPool';
+import CopcWorker from '../worker/worker.ts?worker&inline';
 
 export interface LodClient<N = unknown> {
   readonly tree: LodTree<N>;
@@ -12,6 +14,8 @@ export interface LodSchedulerOptions {
   maxVisibleNodes: number;
   maxPoints: number;
   intervalMs?: number;
+  /** Workers in the decode pool shared by every `CopcDataSource` on this scheduler. Default `5`. */
+  concurrency?: number;
 }
 
 export class LodScheduler {
@@ -19,6 +23,8 @@ export class LodScheduler {
   private lastUpdate = 0;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly removeListeners: (() => void)[];
+  private pool: WorkerPool | undefined;
+  private destroyed = false;
 
   constructor(
     private readonly viewer: Cesium.Viewer,
@@ -36,6 +42,23 @@ export class LodScheduler {
     return () => {
       this.clients.delete(client);
     };
+  }
+
+  /**
+   * The one decode pool of every `CopcDataSource` given this scheduler: a pool
+   * per source is 5 workers per cloud, which runs a many-cloud page out of
+   * memory. Built on first use, so a scheduler with no COPC client spawns nothing.
+   */
+  get workerPool(): WorkerPool {
+    if (!this.pool) {
+      // A load still in flight at destroy() asks afterwards: it gets a dead pool with no workers.
+      this.pool = new WorkerPool(
+        () => new CopcWorker(),
+        this.destroyed ? 0 : (this.options.concurrency ?? 5),
+      );
+      if (this.destroyed) this.pool.destroy();
+    }
+    return this.pool;
   }
 
   update(): void {
@@ -62,6 +85,8 @@ export class LodScheduler {
     this.removeListeners.forEach((remove) => remove());
     clearTimeout(this.retryTimer);
     this.clients.clear();
+    this.destroyed = true;
+    this.pool?.destroy();
   }
 
   private onPreRender(): void {

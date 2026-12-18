@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as Cesium from 'cesium';
 import { LodScheduler, type LodClient } from './LodScheduler';
 import type { LodTree } from './selectNodes';
@@ -91,5 +91,63 @@ describe('LodScheduler', () => {
     viewer.scene.preRender.raiseEvent();
 
     expect(a.calls).toHaveLength(1);
+  });
+});
+
+describe('LodScheduler.workerPool', () => {
+  /** Stands in for the global `Worker` the inlined decode worker constructs. */
+  class FakeWorker {
+    static created: FakeWorker[] = [];
+    terminated = false;
+    constructor() {
+      FakeWorker.created.push(this);
+    }
+    postMessage(): void {}
+    addEventListener(): void {}
+    terminate(): void {
+      this.terminated = true;
+    }
+  }
+
+  beforeEach(() => {
+    FakeWorker.created = [];
+    vi.stubGlobal('Worker', FakeWorker);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('spawns `concurrency` workers on first use, once, however often the pool is asked for', () => {
+    const scheduler = new LodScheduler(fakeViewer(), { ...options, concurrency: 3 });
+    expect(FakeWorker.created).toHaveLength(0); // a scheduler with only non-COPC clients needs none
+
+    const pool = scheduler.workerPool;
+
+    expect(scheduler.workerPool).toBe(pool);
+    expect(FakeWorker.created).toHaveLength(3);
+  });
+
+  it('defaults to 5 workers', () => {
+    void new LodScheduler(fakeViewer(), options).workerPool;
+
+    expect(FakeWorker.created).toHaveLength(5);
+  });
+
+  it('terminates its workers on destroy()', async () => {
+    const scheduler = new LodScheduler(fakeViewer(), options);
+    const pool = scheduler.workerPool;
+
+    scheduler.destroy();
+
+    expect(FakeWorker.created.every((worker) => worker.terminated)).toBe(true);
+    await expect(pool.run('x')).rejects.toThrow(/destroy/);
+  });
+
+  it('spawns no worker for a pool first asked for after destroy()', async () => {
+    const scheduler = new LodScheduler(fakeViewer(), options);
+    scheduler.destroy();
+
+    const pool = scheduler.workerPool;
+
+    expect(FakeWorker.created).toHaveLength(0);
+    await expect(pool.run('x')).rejects.toThrow(/destroy/);
   });
 });

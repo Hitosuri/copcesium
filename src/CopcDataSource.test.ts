@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { Cartesian3, OrientedBoundingBox, type Viewer } from 'cesium';
 import type { Hierarchy } from 'copc';
 import type { NodeRenderData } from './types';
-import type { LodScheduler } from './lod/LodScheduler';
+import type { LodScheduler as LodSchedulerType } from './lod/LodScheduler';
 
 const create = vi.fn();
 const loadHierarchyPage = vi.fn();
@@ -91,6 +91,7 @@ vi.mock('./lod/boundingVolume', async (importOriginal) => {
 });
 
 const { CopcDataSource } = await import('./CopcDataSource');
+const { LodScheduler } = await import('./lod/LodScheduler');
 
 /** A pending-forever cancellable promise, for tests that need to observe a
  *  load stuck mid-flight rather than resolving it. */
@@ -479,7 +480,7 @@ describe('CopcDataSource update loop', () => {
     const scheduler = { add: vi.fn(() => () => {}), update: vi.fn() };
     const { viewer, requestRender } = makeFakeViewer();
     const ds = await CopcDataSource.load('https://example.com/sample.copc.laz', viewer, {
-      scheduler: scheduler as unknown as LodScheduler,
+      scheduler: scheduler as unknown as LodSchedulerType,
     });
     requestRender.mockClear();
 
@@ -1099,6 +1100,73 @@ describe('CopcDataSource update loop', () => {
     expect(workerPoolDestroy).toHaveBeenCalledTimes(1);
     expect(rangeFetcherDestroy).toHaveBeenCalledTimes(1);
     expect(removePrimitive).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('CopcDataSource on a shared LodScheduler', () => {
+  const url = 'https://example.com/sample.copc.laz';
+  const lod = { sseThreshold: 250, maxVisibleNodes: 100, maxPoints: 5_000_000 };
+
+  it('decodes every source of one scheduler through a single pool, which only the scheduler destroys', async () => {
+    const scheduler = new LodScheduler(makeFakeViewer().viewer, { ...lod, concurrency: 3 });
+    mockCopc(undefined);
+    const a = await CopcDataSource.load(url, makeFakeViewer().viewer, { scheduler, autoFrame: false });
+    mockCopc(undefined);
+    const b = await CopcDataSource.load(url, makeFakeViewer().viewer, { scheduler, autoFrame: false });
+
+    expect(workerPoolSizes).toEqual([3]);
+
+    a.destroy();
+    b.destroy();
+    expect(workerPoolDestroy).not.toHaveBeenCalled();
+
+    scheduler.destroy();
+    expect(workerPoolDestroy).toHaveBeenCalledTimes(1);
+  });
+
+  it('destroying one source cancels and drops only its own decode, leaving the pool to the others', async () => {
+    const scheduler = new LodScheduler(makeFakeViewer().viewer, lod);
+    const viewerA = makeFakeViewer();
+    const viewerB = makeFakeViewer();
+    mockCopc(undefined);
+    const a = await CopcDataSource.load(url, viewerA.viewer, { scheduler, autoFrame: false });
+    mockCopc(undefined);
+    const b = await CopcDataSource.load(url, viewerB.viewer, { scheduler, autoFrame: false });
+
+    let finishDecodeA!: (data: NodeRenderData) => void;
+    const decodeA = Object.assign(new Promise<NodeRenderData>((resolve) => (finishDecodeA = resolve)), {
+      cancel: vi.fn(),
+    });
+    const decodeB = makeResolvedCancellable(renderData);
+    workerPoolRun.mockReturnValueOnce(decodeA).mockReturnValueOnce(decodeB);
+
+    a.applySelection(['0-0-0-0']);
+    await vi.waitFor(() => expect(workerPoolRun).toHaveBeenCalledTimes(1));
+    a.destroy();
+
+    expect(decodeA.cancel).toHaveBeenCalledTimes(1);
+    expect(workerPoolDestroy).not.toHaveBeenCalled();
+
+    finishDecodeA(renderData); // a worker that answered before the cancel reached it
+    b.applySelection(['0-0-0-0']);
+    await vi.waitFor(() => expect(viewerB.addPrimitive).toHaveBeenCalledTimes(1));
+
+    expect(decodeB.cancel).not.toHaveBeenCalled();
+    expect(viewerA.addPrimitive).not.toHaveBeenCalled();
+  });
+
+  // The order a React StrictMode effect cleanup produces: the load is still in
+  // flight when the scheduler goes, and the source is destroyed once it resolves.
+  it('survives its scheduler being destroyed before load() resolves, without spawning workers', async () => {
+    const scheduler = new LodScheduler(makeFakeViewer().viewer, lod);
+    mockCopc(undefined);
+
+    const loading = CopcDataSource.load(url, makeFakeViewer().viewer, { scheduler, autoFrame: false });
+    scheduler.destroy();
+    const ds = await loading;
+
+    expect(() => ds.destroy()).not.toThrow();
+    expect(workerPoolSizes.every((size) => size === 0)).toBe(true);
   });
 });
 

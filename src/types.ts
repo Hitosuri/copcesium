@@ -57,7 +57,8 @@ export interface CopcDataSourceOptions {
   geoidOffset?: number;
   /**
    * Worker pool size — how many nodes decode at once. Also the default for
-   * `maxConcurrentRequests`. Default `5`.
+   * `maxConcurrentRequests`. Default `5`. Ignored when `scheduler` is set:
+   * the scheduler's pool and its own `concurrency` are used instead.
    */
   concurrency?: number;
   /**

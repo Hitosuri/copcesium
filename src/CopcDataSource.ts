@@ -299,6 +299,7 @@ export class CopcDataSource implements LodClient<string> {
    *   sources/reloads instead of spinning up (and wasm-recompiling) a fresh
    *   one. When provided, `options.concurrency` is ignored — the pool's own
    *   size wins. `destroy()` never tears down a pool it didn't create.
+   *   `options.scheduler` supplies its own shared pool the same way.
    */
   static async load(
     url: string,
@@ -333,7 +334,8 @@ export class CopcDataSource implements LodClient<string> {
     const converter = resolved.proj !== 'EPSG:4326' ? proj4(resolved.proj, 'EPSG:4326') : null;
     const project = createProjector(converter, resolved.geoidOffset, resolved.zFactor);
 
-    const pool = workerPool ?? new WorkerPool(() => new CopcWorker(), resolved.concurrency);
+    const sharedPool = workerPool ?? resolved.scheduler?.workerPool;
+    const pool = sharedPool ?? new WorkerPool(() => new CopcWorker(), resolved.concurrency);
 
     const dataSource = new CopcDataSource(
       url,
@@ -342,7 +344,7 @@ export class CopcDataSource implements LodClient<string> {
       resolved,
       project,
       pool,
-      !workerPool,
+      !sharedPool,
     );
 
     // Deferred until after the initial camera framing (if any) so the fly-to
@@ -1061,6 +1063,8 @@ export class CopcDataSource implements LodClient<string> {
     this._removeFromScheduler();
     this._rangeFetcher.destroy();
     if (this._ownsPool) this._workerPool.destroy();
+    // A shared pool outlives this source: take its tasks out of the queue and off the workers.
+    else for (const cancel of this._cancels.values()) cancel();
     this._nodeCache.destroy();
     if (this._splats) this._viewer.scene.primitives.remove(this._splats);
     else this._visibleNodes.destroy();

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { WorkerPool, type WorkerRequest, type WorkerResponse } from './WorkerPool';
 
 /** Minimal stand-in for a real Worker; the test drives replies/errors manually. */
@@ -158,15 +158,29 @@ describe('WorkerPool', () => {
     await expect(second).resolves.toBe('b-done');
   });
 
-  it('rejects a task that times out while still waiting in the queue, without dispatching it', async () => {
+  // A pool shared by many data sources can hold a task in its queue far longer
+  // than any decode takes; only time spent on a worker counts.
+  it('counts the timeout from dispatch to a worker, not from the time spent queued', async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => void vi.useRealTimers());
     const { factory, fakeWorkers } = makeFactory();
     const pool = new WorkerPool(factory, 1);
 
     void pool.run('a'); // occupies the only worker
     const queued = pool.run('b', [], 10);
+    let rejection: Error | undefined;
+    queued.catch((err: Error) => (rejection = err));
 
-    await expect(queued).rejects.toThrow(/timed out/);
-    expect(fakeWorkers[0].received).toEqual([{ id: 0, payload: 'a' }]); // 'b' never reached a worker
+    await vi.advanceTimersByTimeAsync(50);
+    expect(rejection).toBeUndefined();
+    expect(fakeWorkers[0].received).toEqual([{ id: 0, payload: 'a' }]);
+
+    fakeWorkers[0].reply({ result: 'a-done' }); // 'b' reaches the worker now
+    await vi.advanceTimersByTimeAsync(9);
+    expect(rejection).toBeUndefined();
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(rejection?.message).toMatch(/timed out/);
   });
 
   it('ignores a late response for a task that already timed out', async () => {

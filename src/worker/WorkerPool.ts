@@ -41,7 +41,9 @@ interface Task {
   transfer: Transferable[];
   resolve: (value: unknown) => void;
   reject: (reason: unknown) => void;
-  timer: ReturnType<typeof setTimeout>;
+  timeoutMs: number;
+  /** Unset while the task waits in `queue`; started once a worker has it. */
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 /**
@@ -80,10 +82,12 @@ export class WorkerPool {
   }
 
   /**
-   * @param timeoutMs Rejects (and frees up the worker/queue slot) if no
-   *   response arrives in time — a hung Range Request or a wasm decode that
-   *   never returns would otherwise wedge that node forever, since nothing
-   *   else would ever remove it from `pending`.
+   * @param timeoutMs Rejects (and frees up the worker slot) if no response
+   *   arrives in time — a hung Range Request or a wasm decode that never
+   *   returns would otherwise wedge that node forever, since nothing else
+   *   would ever remove it from `pending`. Counted from the moment a worker
+   *   gets the task: a pool shared by many data sources can hold a task in
+   *   its queue far longer than a decode takes.
    */
   run<T>(message: unknown, transfer: Transferable[] = [], timeoutMs = 30_000): CancellablePromise<T> {
     if (this.destroyed) {
@@ -99,7 +103,7 @@ export class WorkerPool {
         transfer,
         resolve: resolve as (value: unknown) => void,
         reject,
-        timer: setTimeout(() => this._handleTimeout(task), timeoutMs),
+        timeoutMs,
       };
       this._dispatch(task);
     }) as CancellablePromise<T>;
@@ -129,7 +133,12 @@ export class WorkerPool {
       this.queue.push(task);
       return;
     }
+    this._post(worker, task);
+  }
+
+  private _post(worker: Worker, task: Task): void {
     this.pending.set(worker, task);
+    task.timer = setTimeout(() => this._handleTimeout(task), task.timeoutMs);
     worker.postMessage({ id: task.id, payload: task.message } satisfies WorkerRequest, task.transfer);
   }
 
@@ -170,11 +179,6 @@ export class WorkerPool {
       this._release(worker);
       return;
     }
-    const queueIndex = this.queue.indexOf(task);
-    if (queueIndex !== -1) {
-      this.queue.splice(queueIndex, 1);
-      task.reject(new Error('WorkerPool: task timed out waiting for an idle worker'));
-    }
   }
 
   /**
@@ -208,8 +212,7 @@ export class WorkerPool {
       this.idleWorkers.push(worker);
       return;
     }
-    this.pending.set(worker, next);
-    worker.postMessage({ id: next.id, payload: next.message } satisfies WorkerRequest, next.transfer);
+    this._post(worker, next);
   }
 
   /** Removes a crashed worker from rotation and spins up a replacement, so a
